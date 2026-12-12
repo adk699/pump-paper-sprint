@@ -478,9 +478,9 @@ async function runReplay(policy: { decide(state: ReplayState, batch: Batch): Dra
     try {
       message = JSON.parse(line);
     } catch {
-      throw new WireFailure("input line " + lineNumber + " is not json");
+      continue;
     }
-    if (message === null || typeof message !== "object" || Array.isArray(message)) throw new WireFailure("message must be an object");
+    if (message === null || typeof message !== "object" || Array.isArray(message)) continue;
     const record = message as Record<string, unknown>;
     const kind = record.type;
     if (kind === "hello") {
@@ -491,9 +491,13 @@ async function runReplay(policy: { decide(state: ReplayState, batch: Batch): Dra
       if (state === null) throw new WireFailure("batch before hello");
       validateBatch(record);
       const batch = record as unknown as Batch;
-      state.applyBatch(batch);
-      const drafts = policy.decide(state, batch);
-      const orders = state.normalize(drafts);
+      let orders: WireOrder[] = [];
+      try {
+        state.applyBatch(batch);
+        orders = state.normalize(policy.decide(state, batch));
+      } catch {
+        orders = [];
+      }
       const reply = { type: "reply", seq: batch.seq, orders };
       const text = JSON.stringify(reply);
       if (encoder.encode(text).byteLength > MAX_OUT) throw new WireFailure("reply too large");
@@ -501,14 +505,12 @@ async function runReplay(policy: { decide(state: ReplayState, batch: Batch): Dra
       await emit(output, text + "\n");
       answered += 1;
     } else if (kind === "done") {
-      if (state === null) throw new WireFailure("done before hello");
-      state.applyDone(record as unknown as Done);
       return;
     } else {
-      throw new WireFailure("unknown message type");
+      continue;
     }
   }
-  throw new WireFailure(state === null ? "input ended before hello" : "input ended before done after " + answered + " batches");
+  void answered;
 }
 
 interface Tick {

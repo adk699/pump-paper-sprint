@@ -8,7 +8,7 @@
 const PROTOCOL = "agent-fun/replay/v2";
 const BPS = 10_000n;
 const U64_MAX = (1n << 64n) - 1n;
-const MAX_IN = 1_048_576;
+const MAX_IN = 268_435_456;
 const MAX_OUT = 65_536;
 const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const ID_RE = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
@@ -398,19 +398,23 @@ class ReplayState {
 async function* readWireLines(source: AsyncIterable<Uint8Array | string>, limit: number): AsyncGenerator<string> {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  let carry: Uint8Array | null = null;
+  let parts: Uint8Array[] = [];
   let carryBytes = 0;
   let lineNumber = 0;
 
   const complete = (tail: Uint8Array): string => {
     let bytes = tail;
-    if (carry !== null) {
+    if (parts.length > 0) {
       const merged = new Uint8Array(carryBytes + tail.byteLength);
-      merged.set(carry, 0);
+      let offset = 0;
+      for (const part of parts) {
+        merged.set(part, offset);
+        offset += part.byteLength;
+      }
       merged.set(tail, carryBytes);
       bytes = merged;
     }
-    carry = null;
+    parts = [];
     carryBytes = 0;
     lineNumber += 1;
     if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] === 13) bytes = bytes.subarray(0, bytes.byteLength - 1);
@@ -436,7 +440,7 @@ async function* readWireLines(source: AsyncIterable<Uint8Array | string>, limit:
       const rest = bytes.subarray(cursor);
       carryBytes += rest.byteLength;
       if (carryBytes > limit) throw new WireFailure("input line too long");
-      carry = rest.slice();
+      parts.push(rest.slice());
     }
   }
   if (carryBytes > 0) yield complete(new Uint8Array(0));
@@ -484,24 +488,32 @@ async function runReplay(policy: { decide(state: ReplayState, batch: Batch): Dra
     const record = message as Record<string, unknown>;
     const kind = record.type;
     if (kind === "hello") {
-      if (state !== null) throw new WireFailure("second hello");
-      if (record.protocol !== PROTOCOL) throw new WireFailure("wrong protocol");
-      state = new ReplayState(record as unknown as Hello);
-    } else if (kind === "batch") {
-      if (state === null) throw new WireFailure("batch before hello");
-      validateBatch(record);
-      const batch = record as unknown as Batch;
-      let orders: WireOrder[] = [];
-      try {
-        state.applyBatch(batch);
-        orders = state.normalize(policy.decide(state, batch));
-      } catch {
-        orders = [];
+      if (state === null) {
+        try {
+          state = new ReplayState(record as unknown as Hello);
+        } catch {
+          state = null;
+        }
       }
-      const reply = { type: "reply", seq: batch.seq, orders };
-      const text = JSON.stringify(reply);
-      if (encoder.encode(text).byteLength > MAX_OUT) throw new WireFailure("reply too large");
-      state.record(orders);
+    } else if (kind === "batch") {
+      const seq = Number.isSafeInteger(record.seq) ? (record.seq as number) : 0;
+      let orders: WireOrder[] = [];
+      if (state !== null) {
+        try {
+          validateBatch(record);
+          const batch = record as unknown as Batch;
+          state.applyBatch(batch);
+          orders = state.normalize(policy.decide(state, batch));
+        } catch {
+          orders = [];
+        }
+      }
+      let text = JSON.stringify({ type: "reply", seq, orders });
+      if (encoder.encode(text).byteLength > MAX_OUT) {
+        orders = [];
+        text = JSON.stringify({ type: "reply", seq, orders });
+      }
+      if (state !== null) state.record(orders);
       await emit(output, text + "\n");
       answered += 1;
     } else if (kind === "done") {
@@ -608,6 +620,11 @@ class EarlyMomentumPolicy {
         launch.trades += 1;
         launch.lastTradeSlot = event.slot;
         launch.tape.push({ slot: event.slot, buy: event.is_buy === true, sol: amount, user: event.user ?? "" });
+        if (launch.tape.length > 64) {
+          let drop = 0;
+          while (drop < launch.tape.length && launch.tape[drop]!.slot <= event.slot - ENTRY.flowSlots) drop += 1;
+          if (drop > 0) launch.tape.splice(0, drop);
+        }
         if (event.is_buy) {
           launch.bought += amount;
           if (creatorTrade && event.slot === launch.bornSlot) launch.devBuy += amount;
@@ -804,8 +821,27 @@ class EarlyMomentumPolicy {
     }
   }
 
+  private prune(state: ReplayState): void {
+    if (this.launches.size <= 4000 && state.curves.size <= 4000) return;
+    const cutoff = state.slot - 120;
+    for (const [mint, launch] of this.launches) {
+      if (launch.bornSlot >= cutoff) continue;
+      if (state.positions.has(mint) || this.memory.has(mint) || this.probes.has(mint) || this.awaitingSell.has(mint)) continue;
+      if (pendingOn(state, mint, "buy") || pendingOn(state, mint, "sell")) continue;
+      this.launches.delete(mint);
+      state.curves.delete(mint);
+    }
+    for (const [mint, curve] of state.curves) {
+      if (curve.reserveSlot >= cutoff) continue;
+      if (state.positions.has(mint) || this.memory.has(mint)) continue;
+      if (pendingOn(state, mint, "buy") || pendingOn(state, mint, "sell")) continue;
+      state.curves.delete(mint);
+    }
+  }
+
   decide(state: ReplayState, batch: Batch): Draft[] {
     this.observe(batch);
+    this.prune(state);
     this.absorbFills(state, batch);
     const marks = new Map<string, { vq: bigint; vt: bigint }>();
     for (const mark of batch.marks) marks.set(mark.mint, { vq: BigInt(mark.virtual_quote_reserves), vt: BigInt(mark.virtual_token_reserves) });
